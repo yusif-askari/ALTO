@@ -22,6 +22,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from triton.runtime.errors import OutOfResources
 
 
 def _configs():
@@ -125,6 +126,24 @@ def _wgrad_seg_accum_kernel(
 _ACCUM_CFG = {}
 
 
+def best_inplace_config(launch, configs):
+    """Fastest config of an in-place kernel, timed with `launch(cfg)` writing into a scratch output.
+    Configs that do not fit the hardware (shared memory, registers) are skipped."""
+    best, best_t, err = None, float("inf"), None
+    for cfg in configs:
+        try:
+            launch(cfg)
+            t = triton.testing.do_bench(lambda: launch(cfg), warmup=3, rep=10)
+        except OutOfResources as e:
+            err = e
+            continue
+        if t < best_t:
+            best, best_t = cfg, t
+    if best is None:
+        raise err
+    return best
+
+
 def wgrad_accumulate(grad_output, inputs, expert_indices, go_scales, input_scales, main_grad_ptrs,
                      main_grad_like):
     """main_grad[e] += dyᵀ_e · x_e for every expert e, in fp32, with the operands of
@@ -132,33 +151,35 @@ def wgrad_accumulate(grad_output, inputs, expert_indices, go_scales, input_scale
     gradient-accumulation fusion of TE's GroupedLinear for ALTO's grouped wgrad, no bf16 dW in between.
 
     main_grad_ptrs [E] int64: data_ptr of every expert's main_grad (all of the shape, dtype and strides of
-    main_grad_like [N, K], fp32 or bf16). Tile sizes: the autotuned config of the out-of-place kernel for
-    the same (N, K), tuned once here on a scratch output if needed."""
+    main_grad_like [N, K], fp32 or bf16). Tile sizes: the in-place kernel is tuned once per shape on scratch
+    outputs (best_inplace_config; it cannot be autotuned on main_grad, each trial would add once more). It
+    needs more shared memory than the out-of-place kernel (the fp32 accumulator tile is read back), so the
+    out-of-place kernel's best config does not always fit (5B shapes: 256 KiB required, 160 KiB available)."""
     num_experts = main_grad_ptrs.shape[0]
     TP2, N = grad_output.shape
     _, K = inputs.shape
     assert main_grad_like.shape == (N, K) and main_grad_like.dtype in (torch.float32, torch.bfloat16)
     assert main_grad_ptrs.dtype == torch.int64 and main_grad_ptrs.is_contiguous()
     seg = segment_offsets(expert_indices, num_experts)
-    key = (N, K)
-    if key not in _ACCUM_CFG:
-        scratch = torch.empty((num_experts, N, K), device=grad_output.device, dtype=torch.bfloat16)
-        grid = lambda META: (triton.cdiv(N, META["BLOCK_N"]), triton.cdiv(K, META["BLOCK_K"]), num_experts)
-        _wgrad_seg_kernel[grid](
-            grad_output, inputs, scratch, seg, go_scales, input_scales,
+    mg_fp32 = main_grad_like.dtype == torch.float32
+    stride_wn, stride_wk = main_grad_like.stride()
+
+    def launch(cfg, ptrs):
+        grid = (triton.cdiv(N, cfg.kwargs["BLOCK_N"]), triton.cdiv(K, cfg.kwargs["BLOCK_K"]), num_experts)
+        _wgrad_seg_accum_kernel[grid](
+            grad_output, inputs, seg, go_scales, input_scales, ptrs,
             grad_output.stride(0), grad_output.stride(1), inputs.stride(0), inputs.stride(1),
-            *scratch.stride(), go_scales.stride(0), go_scales.stride(1), input_scales.stride(0),
-            input_scales.stride(1), N, K)
-        _ACCUM_CFG[key] = _wgrad_seg_kernel.best_config
-    cfg = _ACCUM_CFG[key]
-    grid = (triton.cdiv(N, cfg.kwargs["BLOCK_N"]), triton.cdiv(K, cfg.kwargs["BLOCK_K"]), num_experts)
-    _wgrad_seg_accum_kernel[grid](
-        grad_output, inputs, seg, go_scales, input_scales, main_grad_ptrs,
-        grad_output.stride(0), grad_output.stride(1), inputs.stride(0), inputs.stride(1),
-        main_grad_like.stride(0), main_grad_like.stride(1),
-        go_scales.stride(0), go_scales.stride(1), input_scales.stride(0), input_scales.stride(1),
-        N, K, MG_FP32=main_grad_like.dtype == torch.float32,
-        num_warps=cfg.num_warps, num_stages=cfg.num_stages, **cfg.kwargs)
+            stride_wn, stride_wk,
+            go_scales.stride(0), go_scales.stride(1), input_scales.stride(0), input_scales.stride(1),
+            N, K, MG_FP32=mg_fp32, num_warps=cfg.num_warps, num_stages=cfg.num_stages, **cfg.kwargs)
+
+    key = (N, K, mg_fp32, stride_wn, stride_wk)
+    if key not in _ACCUM_CFG:
+        scratch = [torch.zeros_like(main_grad_like) for _ in range(num_experts)]
+        sptrs = torch.tensor([t.data_ptr() for t in scratch], dtype=torch.int64, device=main_grad_ptrs.device)
+        _ACCUM_CFG[key] = best_inplace_config(lambda cfg: launch(cfg, sptrs), _configs())
+        del scratch
+    launch(_ACCUM_CFG[key], main_grad_ptrs)
 
 
 def segment_offsets(expert_indices: torch.Tensor, num_experts: int) -> torch.Tensor:

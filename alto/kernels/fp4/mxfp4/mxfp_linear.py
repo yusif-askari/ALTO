@@ -287,29 +287,36 @@ _ACCUM_CFG = {}
 
 def blockwise_mxfp4_gemm_accumulate_(a, a_s, b, b_s, out):
     """out [M, N] += aᵀ · b in fp32 (fp32 or bf16 out), for the wgrad operands: a [K/2, M], b [K/2, N] packed
-    along the contraction axis K (tokens), 1-D scales a_s [K/32, M], b_s [K/32, N]. Same kernel and tiles as
-    blockwise_mxfp4_gemm(a, a_s, b, b_s, trans_a=True); the in-place launch is not autotuned (each trial
-    would add once more): it uses the config tuned for the same shapes, tuned here once if needed."""
+    along the contraction axis K (tokens), 1-D scales a_s [K/32, M], b_s [K/32, N]. Same kernel as
+    blockwise_mxfp4_gemm(a, a_s, b, b_s, trans_a=True) with ACCUM; the in-place launch cannot be autotuned on
+    `out` (each trial would add once more): it is tuned once per shape on a scratch output, over the
+    kernel's configs that fit the hardware (the accumulating epilogue needs more shared memory)."""
+    from alto.kernels.fp4.mxfp4.mxfp_grouped_gemm.wgrad_segmented import best_inplace_config
+
     K2, M = a.shape
     K2b, N = b.shape
     K = 2 * K2
     assert K2b == K2 and out.shape == (M, N) and out.dtype in (torch.float32, torch.bfloat16)
     assert a_s.shape == (K // BLOCK_SIZE_DEFAULT, M) and b_s.shape == (K // BLOCK_SIZE_DEFAULT, N)
-    key = (M, N, K)
-    if key not in _ACCUM_CFG:
-        blockwise_mxfp4_gemm(a, a_s, b, b_s, trans_a=True, output_dtype=out.dtype)
-        _ACCUM_CFG[key] = blockwise_mxfp4_gemm_kernel.best_config
-    cfg = _ACCUM_CFG[key]
     stride_ak, stride_am = a.stride()
     stride_ask, stride_asm = a_s.stride()
     stride_bk, stride_bn = b.stride()
     stride_bsk, stride_bsn = b_s.stride()
-    grid = (triton.cdiv(M, cfg.kwargs["BLOCK_SIZE_M"]), triton.cdiv(N, cfg.kwargs["BLOCK_SIZE_N"]))
-    blockwise_mxfp4_gemm_kernel.fn[grid](
-        a, b, out, a_s, b_s, stride_am, stride_ak, stride_bn, stride_bk, out.stride(0), out.stride(1),
-        stride_asm, stride_ask, stride_bsn, stride_bsk, M, N, K,
-        QUANT_BLOCK_SIZE=BLOCK_SIZE_DEFAULT, USE_2DBLOCK_A=False, USE_2DBLOCK_B=False, K_PACK_A=True,
-        K_PACK_B=True, ACCUM=True, num_warps=cfg.num_warps, num_stages=cfg.num_stages, **cfg.kwargs)
+
+    def launch(cfg, c):
+        grid = (triton.cdiv(M, cfg.kwargs["BLOCK_SIZE_M"]), triton.cdiv(N, cfg.kwargs["BLOCK_SIZE_N"]))
+        blockwise_mxfp4_gemm_kernel.fn[grid](
+            a, b, c, a_s, b_s, stride_am, stride_ak, stride_bn, stride_bk, c.stride(0), c.stride(1),
+            stride_asm, stride_ask, stride_bsn, stride_bsk, M, N, K,
+            QUANT_BLOCK_SIZE=BLOCK_SIZE_DEFAULT, USE_2DBLOCK_A=False, USE_2DBLOCK_B=False, K_PACK_A=True,
+            K_PACK_B=True, ACCUM=True, num_warps=cfg.num_warps, num_stages=cfg.num_stages, **cfg.kwargs)
+
+    key = (M, N, K, out.dtype, out.stride())
+    if key not in _ACCUM_CFG:
+        scratch = torch.zeros_like(out)
+        _ACCUM_CFG[key] = best_inplace_config(lambda cfg: launch(cfg, scratch), blockwise_mxfp4_gemm_kernel.configs)
+        del scratch
+    launch(_ACCUM_CFG[key], out)
 
 
 @torch.compiler.allow_in_graph
