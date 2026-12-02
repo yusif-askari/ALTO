@@ -17,7 +17,8 @@ the unit test are in Megatron; the benchmarks and their results are in optional-
 
 | Repository | File | Content |
 |---|---|---|
-| ALTO | `alto/kernels/fp4/mxfp4/mxfp_grouped_gemm/fused_spglu.py` | The kernels (492 lines). Imports only ALTO's MXFP4 quantization primitives. |
+| ALTO | `alto/kernels/fp4/mxfp4/mxfp_grouped_gemm/fused_spglu.py` | The kernels (427 lines). |
+| ALTO | `alto/kernels/fp4/mxfp4/mxfp_grouped_gemm/fused_common.py` | What these kernels share with the SwiGLU kernels of `fused_swiglu_min.py` (74 lines): `_exp`, `_quant_store`, the list of tiles. Imports only ALTO's MXFP4 quantization primitives. |
 | ALTO | `alto/kernels/fp4/mxfp4/mxfp_grouped_gemm/fused_spglu.md` | This document. |
 | Megatron | `megatron/core/exp_gates.py`, class `ExpPGLUSplit` | The gate in PyTorch (fp32), `--exp-gate exp_pglu_split`. Reference implementation, and the path without fused kernels. |
 | Megatron | `megatron/core/mxfp4_alto.py` | Calls the two kernels inside the autograd function of the expert MLP. |
@@ -233,19 +234,21 @@ the counts; it takes 15 seconds and needs no GPU time.
 
 ## 7 Code map
 
-| Lines | Function | Role |
+| Lines (`fused_spglu.py` unless named) | Function | Role |
 |---|---|---|
-| 33–49 | `_exp`, `_log1p` | exponential and logarithm on hardware instructions (4.3) |
-| 51–77 | `_power`, `_dG_dq`, `_recip0` | `E`, `G`, `dG/dq` with their series (4.2, 5) |
-| 79–100 | `_coef` | per-expert scalars (4.4) |
-| 102–109 | `_cut` | block boundary (6) |
-| 111–129 | `_terms` | per-element terms shared by gate and derivatives; called by both kernels, so both evaluate the same function |
-| 132–173 | `_quant_store` | both MXFP4 quantizations of one bf16 tile; used for `h` and for each half of `dy` |
-| 180–258 | `_fc1_spglu_quant_kernel` | forward kernel |
-| 260–287 | `fc1_spglu_quant` | Python entry point of the forward kernel |
-| 290–404 | `_fc2_dgrad_spglu_bwd_kernel` | backward kernel |
-| 406–445 | `_first_row_of`, `_param_grad_kernel` | parameter-gradient kernel |
-| 447–492 | `fc2_dgrad_spglu_bwd`, `_check` | Python entry point of the backward and parameter-gradient kernels |
+| `fused_common.py` 12–18 | `_exp` | exponential on the hardware `exp2` (4.3) |
+| `fused_common.py` 21–60 | `_quant_store` | both MXFP4 quantizations of one bf16 tile; used for `h` and for each half of `dy` |
+| `fused_common.py` 63–74 | `tile_configs` | the tiles the autotuner tries |
+| 33–40 | `_log1p` | logarithm on the hardware `log` (4.3) |
+| 42–68 | `_power`, `_dG_dq`, `_recip0` | `E`, `G`, `dG/dq` with their series (4.2, 5) |
+| 70–91 | `_coef` | per-expert scalars (4.4) |
+| 93–100 | `_cut` | block boundary (6) |
+| 102–120 | `_terms` | per-element terms shared by gate and derivatives; called by both kernels, so both evaluate the same function |
+| 124–197 | `_fc1_spglu_quant_kernel` | forward kernel |
+| 199–226 | `fc1_spglu_quant` | Python entry point of the forward kernel |
+| 231–340 | `_fc2_dgrad_spglu_bwd_kernel` | backward kernel |
+| 342–380 | `_first_row_of`, `_param_grad_kernel` | parameter-gradient kernel |
+| 382–427 | `fc2_dgrad_spglu_bwd`, `_check` | Python entry point of the backward and parameter-gradient kernels |
 
 Both kernels are autotuned over a list of tile shapes per problem shape (Triton `autotune`). At the 5B shape the
 chosen tiles are 64x64 rows by features, depth 128, 2 warps (forward) and 4 warps (backward).
@@ -297,8 +300,12 @@ experts on the GPU, 98,304 routed rows per call. "First version" is the split PG
 | 584330 | MI350X | benchmark and unit test, with the backward kernel at 169 registers (before the fix of section 6) | 9 min 51 s |
 | 584391 | MI350X | benchmark and unit test, final state of this file; all numbers below are from this job unless another job is named | 9 min 55 s |
 | 584334 | MI350X | 5B training steps for SwiGLU, PGLU, split PGLU; cancelled during the first split PGLU run | 29 min 29 s |
+| 584491, 584494 | MI350X, MI210 | after `_exp`, `_quant_store` and the tile list moved to `fused_common.py`: unit test, cost part of the benchmark, gate-math check | 26 min 48 s (with the SwiGLU checks), 40 s |
 
-The three MI350X jobs ran on the same node (`k007-005-v5`) and cost 0.14 charged hours together. Result files are in
+The first three MI350X jobs ran on the same node (`k007-005-v5`) and cost 0.14 charged hours together. Job 584491
+confirms the numbers below for the file as it is now: same register and instruction counts (forward 150 / 1,965,
+backward 163 / 2,579), forward 0.338 ms and backward 0.558 ms per call, the same mismatch counts in the unit test
+(202 of `h`, 477 of `dy`), the same differences against the first version. Result files are in
 optional-project, `amd-mi355x-mxfp4/train/bench/`: `spglu_min.<job>.json` (benchmark), `spglu_min.<job>.test.json`
 (unit test), `spglu_gate_math.584341.json`.
 
