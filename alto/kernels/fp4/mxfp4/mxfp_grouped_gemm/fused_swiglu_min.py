@@ -24,18 +24,18 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from .autotune import ALIGN_SIZE_M
-from .fused_common import _exp, _quant_store, tile_configs
+from .fused_common import _exp, _patch_corr, _quant_store, tile_configs
 
 
 # ------------------------------------------------------------------------------------------------- forward
-@triton.autotune(configs=tile_configs("BLOCK_K"), key=["F", "K", "TP_BUCKET", "ROW_MAP", "STORE_H"])
+@triton.autotune(configs=tile_configs("BLOCK_K"), key=["F", "K", "TP_BUCKET", "ROW_MAP", "STORE_H", "ROT_Q"])
 @triton.jit
 def _fc1_swiglu_quant_kernel(
     xq_ptr, xs_ptr, w_ptr, ws_ptr, idx_ptr, p_ptr, rows_ptr, had_ptr,
     y_ptr, qa_ptr, sa_ptr, qb_ptr, sb_ptr, h_ptr,
     stride_we, stride_wn, stride_wse, stride_wsn, Tp, TP_BUCKET,
     F: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    ROW_MAP: tl.constexpr, STORE_H: tl.constexpr,
+    ROW_MAP: tl.constexpr, STORE_H: tl.constexpr, ROT_Q: tl.constexpr,
 ):
     QB: tl.constexpr = 32
     KP: tl.constexpr = K // 2              # packed K
@@ -95,10 +95,10 @@ def _fc1_swiglu_quant_kernel(
     hr = tl.arange(0, QB)
     ht = tl.load(had_ptr + hr[None, :] * QB + hr[:, None])
     _quant_store(h, 0, 0, ht, n0, F, offs_m, mask_m, m0, Tp, qa_ptr, sa_ptr, qb_ptr, sb_ptr,
-                 NC=F, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, USE_SR=False)
+                 NC=F, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, USE_SR=False, ROT_Q=ROT_Q)
 
 
-def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, src_rows=None, store_h=False):
+def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, src_rows=None, store_h=False, rot_q=False):
     """Routed fc1 + SwiGLU + quantization of the fc2 input, one kernel.
 
     xq [Tp, K/2] uint8, xs [Tp, K/32] uint8: Q(x) along K; Tp = grouped rows, every expert segment a multiple of 128
@@ -106,6 +106,7 @@ def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, src_rows=N
     expert_indices [Tp] int32 (ascending); hadamard [32, 32]
     probs [Tp] (0 on padding rows); or, with src_rows [Tp] int32 (token of each grouped row, < 0 for padding),
     probs [T] in token order
+    rot_q (row correction): qb, sb = Q(H Q(h)) from the rounded values of qa, sa, in place of Q(H h) (_quant_store).
     Returns y [Tp, 2F] bf16, qa [Tp, F/2], sa [Tp, F/32], qb [Tp/2, F], sb [Tp/32, F] (+ h [Tp, F] bf16 if store_h)."""
     Tp, KP = xq.shape
     E, F2, _ = wq.shape
@@ -123,20 +124,20 @@ def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, src_rows=N
     _fc1_swiglu_quant_kernel[lambda M: (triton.cdiv(Tp, M["BLOCK_M"]), triton.cdiv(F, M["BLOCK_N"]))](
         xq, xs, wq, ws, expert_indices, probs.contiguous(), src_rows if src_rows is not None else expert_indices, h_t,
         y, qa, sa, qb, sb, h, wq.stride(0), wq.stride(1), ws.stride(0), ws.stride(1),
-        Tp, triton.next_power_of_2(Tp), F=F, K=K, ROW_MAP=src_rows is not None, STORE_H=store_h)
+        Tp, triton.next_power_of_2(Tp), F=F, K=K, ROW_MAP=src_rows is not None, STORE_H=store_h, ROT_Q=bool(rot_q))
     return (y, qa, sa, qb.t(), sb.t()) + ((h,) if store_h else ())
 
 
 # ------------------------------------------------------------------------------------------------- backward
-@triton.autotune(configs=tile_configs("BLOCK_D"), key=["F", "D", "TP_BUCKET", "USE_SR", "ROW_MAP"])
+@triton.autotune(configs=tile_configs("BLOCK_D"), key=["F", "D", "TP_BUCKET", "USE_SR", "ROW_MAP", "CORR"])
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def _fc2_dgrad_swiglu_bwd_kernel(
     dq_ptr, ds_ptr, w_ptr, ws_ptr, idx_ptr, y_ptr, p_ptr, rows_ptr, had_ptr,
-    gq_ptr, gs_ptr, gqt_ptr, gst_ptr, dpp_ptr, dy_ptr,
+    gq_ptr, gs_ptr, gqt_ptr, gst_ptr, dpp_ptr, dy_ptr, hq_ptr, hs_ptr,
     stride_we, stride_wd, stride_wse, stride_wsd, stride_wsf,
     philox_seed, philox_offset, Tp, TP_BUCKET, T_OUT,
     F: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr,
-    USE_SR: tl.constexpr, ROW_MAP: tl.constexpr, STORE_DY: tl.constexpr,
+    USE_SR: tl.constexpr, ROW_MAP: tl.constexpr, STORE_DY: tl.constexpr, CORR: tl.constexpr,
 ):
     QB: tl.constexpr = 32
     DP: tl.constexpr = D // 2
@@ -184,6 +185,9 @@ def _fc2_dgrad_swiglu_bwd_kernel(
     en = _exp(-g)
     s = libdevice.fast_dividef(1.0, en + 1.0)
     silu = g * s
+    if CORR:         # MXFP4_ROW_CORR: dh corrected for the rounding of the fc2 input, per 32 rows x 32 features
+        dh = _patch_corr(dh, silu, v, p, hq_ptr, hs_ptr, offs_m, mask_m, n0, Tp, dpp_ptr,
+                         F=F, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, CUT=False)
     dpp = tl.sum((silu * v) * dh, axis=1)
     dhp = dh * p[:, None]
     d_val = (dhp * silu).to(tl.bfloat16)
@@ -218,11 +222,13 @@ def _fc2_dgrad_swiglu_bwd_kernel(
 
 
 def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, use_sr=True, src_rows=None,
-                         store_dy=False):
+                         store_dy=False, hq=None, hs=None):
     """Routed fc2 input gradient + SwiGLU backward + quantization of the fc1 output gradient, one kernel.
 
     dq [Tp, D/2], ds [Tp, D/32]: Q(dout) along D; w2q [E, D, F/2], w2s [E, D/32, F/32]: Q(W2) in 32x32 tiles
     y [Tp, 2F] bf16 (from fc1_swiglu_quant); expert_indices, probs, src_rows, hadamard as in fc1_swiglu_quant
+    hq [Tp, F/2], hs [Tp, F/32] (optional; qa, sa of fc1_swiglu_quant): with them dh is corrected for the rounding of
+    the fc2 input, one coefficient per 32 rows x 32 features (fused_common._patch_corr), before the SwiGLU backward.
     Returns gq [Tp, F], gs [Tp, 2F/32], gq_t [Tp/2, 2F], gs_t [Tp/32, 2F] (the fc1 output gradient dy, quantized
     along 2F and, rotated, along the tokens), dprobs [Tp] (or [T] in token order with src_rows) fp32
     (+ dy [Tp, 2F] bf16 if store_dy)."""
@@ -240,14 +246,18 @@ def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, u
     t_out = probs.shape[0] if src_rows is not None else Tp
     dpp = torch.zeros((triton.cdiv(F, 32), t_out), dtype=torch.float32, device=dev)   # one row per column tile
     dy = torch.empty((Tp, 2 * F), dtype=torch.bfloat16, device=dev) if store_dy else y
+    corr = hq is not None
+    assert not corr or (hq.shape == (Tp, F // 2) and hs.shape == (Tp, F // 32) and hq.is_contiguous()
+                        and hs.is_contiguous()), (hq.shape, hs.shape)
     seed = torch.randint(0, 2**31 - 1, (1,)).item()
     offset = torch.randint(0, 2**30 - 1, (1,)).item()
     _fc2_dgrad_swiglu_bwd_kernel[lambda M: (triton.cdiv(Tp, M["BLOCK_M"]), triton.cdiv(F, M["BLOCK_N"]))](
         dq, ds, w2q, w2s, expert_indices, y, probs.contiguous().float(),
         src_rows if src_rows is not None else expert_indices, h_t, gq, gs, gqt, gst, dpp, dy,
+        hq if corr else dq, hs if corr else ds,
         w2q.stride(0), w2q.stride(1), w2s.stride(0), w2s.stride(1), w2s.stride(2),
         seed, offset, Tp, triton.next_power_of_2(Tp), t_out,
-        F=F, D=D, USE_SR=use_sr, ROW_MAP=src_rows is not None, STORE_DY=store_dy)
+        F=F, D=D, USE_SR=use_sr, ROW_MAP=src_rows is not None, STORE_DY=store_dy, CORR=corr)
     n_tiles = triton.cdiv(F, _fc2_dgrad_swiglu_bwd_kernel.best_config.kwargs["BLOCK_N"])
     return (gq, gs, gqt.t(), gst.t(), dpp[:n_tiles].sum(0)) + ((dy,) if store_dy else ())
 

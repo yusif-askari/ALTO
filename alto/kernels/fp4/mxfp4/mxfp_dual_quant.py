@@ -22,7 +22,7 @@ import triton.language as tl
 
 from alto.kernels.fp4.mxfp4.mxfp_quantization import SR_BF16
 
-from .mxfp_quantization import _calculate_scales, _pack_fp4, is_cdna4
+from .mxfp_quantization import _calculate_scales, _pack_fp4, _unpack_fp4, is_cdna4
 
 
 @triton.jit
@@ -56,7 +56,7 @@ def _configs():
     return [triton.Config({"BLOCK_T": t, "BLOCK_C": c}, num_warps=w, num_stages=1) for t, c, w in shapes]
 
 
-@triton.autotune(configs=_configs(), key=["T_BUCKET", "C_BUCKET", "USE_SR", "SCALE_SELECTION", "ROW_MAP"])
+@triton.autotune(configs=_configs(), key=["T_BUCKET", "C_BUCKET", "USE_SR", "SCALE_SELECTION", "ROW_MAP", "ROT_Q"])
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def _dual_quant_kernel(
     x_ptr, h_ptr, rows_ptr,
@@ -66,6 +66,7 @@ def _dual_quant_kernel(
     T, C, T_BUCKET, C_BUCKET,
     BLOCK_T: tl.constexpr, BLOCK_C: tl.constexpr,
     USE_SR: tl.constexpr, USE_ASM: tl.constexpr, SCALE_SELECTION: tl.constexpr, ROW_MAP: tl.constexpr,
+    ROT_Q: tl.constexpr,
 ):
     QB: tl.constexpr = 32
     pid_t = tl.program_id(0)
@@ -118,6 +119,9 @@ def _dual_quant_kernel(
     # quantize along tokens (rows = features, blocks of 32 tokens)
     hr = tl.arange(0, QB)
     ht = tl.load(h_ptr + hr[None, :] * QB + hr[:, None])                 # Hᵀ: ht[j, i] = H[i, j]
+    if ROT_Q:
+        # B = Q(H·Q(x)): rotate the rounded values of A (dequantized in registers; exact in bf16), not x
+        x = _unpack_fp4(qa, sa, tl.bfloat16, BLOCK_T, BLOCK_C, QB, False, True)
     xt = tl.trans(x)                                                      # [BLOCK_C, BLOCK_T]
     xg = tl.reshape(xt, (BLOCK_C * BLOCK_T // QB, QB))                    # rows (c, token group), cols j
     r = tl.dot(xg, ht, out_dtype=tl.float32)                              # r[(c,g), i] = (H x_g)[i, c]
@@ -143,13 +147,18 @@ def dual_quantize_supported(x: torch.Tensor) -> bool:
 
 
 def dual_quantize(x: torch.Tensor, hadamard: torch.Tensor, use_sr: bool = False,
-                  blockscale_selection: str = "default", src_rows: torch.Tensor = None):
+                  blockscale_selection: str = "default", src_rows: torch.Tensor = None, rot_rounded: bool = False):
     """x [T, C] bf16, hadamard [32, 32] (the matrix applied as H @ x_block). Returns
     (qa [T, C/2], sa [T, C/32], qb [T/2, C] view, sb [T/32, C] view).
 
     src_rows [Tp] int32 (optional): quantize the row-gathered tensor xp[t] = x[src_rows[t]] (0 where
     src_rows[t] < 0) without writing it, e.g. x in Megatron's unpadded expert layout and xp ALTO's
-    128-aligned one; the outputs then have Tp rows, bit-identical to dual_quantize(xp)."""
+    128-aligned one; the outputs then have Tp rows, bit-identical to dual_quantize(xp).
+
+    rot_rounded (round to nearest only): qb, sb = Q(H·Q(x)) along tokens, with Q(x) the rounded values of qa, sa,
+    in place of Q(H·x). For the input of a forward GEMM this builds the weight gradient from the operand the
+    forward multiplied (the row correction of the weight gradient needs that)."""
+    assert not (rot_rounded and use_sr), "rot_rounded is for forward operands (round to nearest)"
     if src_rows is not None:
         assert src_rows.dtype == torch.int32 and src_rows.is_contiguous() and src_rows.shape[0] % 32 == 0
         assert x.dim() == 2 and x.dtype == torch.bfloat16 and x.shape[1] % 32 == 0 and is_cdna4()
@@ -170,5 +179,6 @@ def dual_quantize(x: torch.Tensor, hadamard: torch.Tensor, use_sr: bool = False,
         x, h, src_rows if src_rows is not None else x, qa, sa, qb, sb, x.stride(0), x.stride(1), seed, offset,
         T, C, triton.next_power_of_2(T), triton.next_power_of_2(C),
         USE_SR=use_sr, USE_ASM=True, SCALE_SELECTION=blockscale_selection, ROW_MAP=src_rows is not None,
+        ROT_Q=bool(rot_rounded),
     )
     return qa, sa, qb.t(), sb.t()

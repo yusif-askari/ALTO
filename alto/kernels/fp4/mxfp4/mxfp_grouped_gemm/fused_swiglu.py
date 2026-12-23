@@ -47,8 +47,9 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from ..mxfp_quantization import _calculate_scales, _pack_fp4
+from ..mxfp_quantization import _calculate_scales, _pack_fp4, _unpack_fp4
 from .autotune import ALIGN_SIZE_M
+from .fused_common import _patch_corr
 
 
 # ---- pglu (GATE=1): the formulas of Megatron's megatron/core/exp_gates.py (the reference)
@@ -403,7 +404,7 @@ def _configs():
 
 
 @triton.autotune(configs=_configs(), key=["F", "K", "TP_BUCKET", "STORE_H", "ROW_MAP", "STORE_Y", "GATE", "PGLU_FAST",
-                                            "SWIGLU_FAST", "FWD_FC1_FP32", "PGLU_COEF_FAST"])
+                                            "SWIGLU_FAST", "FWD_FC1_FP32", "PGLU_COEF_FAST", "ROT_Q"])
 @triton.jit
 def _fc1_swiglu_quant_kernel(
     xq_ptr, xs_ptr, w_ptr, ws_ptr, idx_ptr, p_ptr, rows_ptr, had_ptr, rho_ptr, gb_ptr, rr_ptr,
@@ -415,6 +416,7 @@ def _fc1_swiglu_quant_kernel(
     SCALE_SELECTION: tl.constexpr, STORE_H: tl.constexpr, ROW_MAP: tl.constexpr,
     STORE_Y: tl.constexpr = True, GATE: tl.constexpr = 0, PGLU_FAST: tl.constexpr = 0,
     SWIGLU_FAST: tl.constexpr = 0, FWD_FC1_FP32: tl.constexpr = 0, PGLU_COEF_FAST: tl.constexpr = 0,
+    ROT_Q: tl.constexpr = False,
 ):
     QB: tl.constexpr = 32
     KP: tl.constexpr = K // 2              # packed K
@@ -527,6 +529,10 @@ def _fc1_swiglu_quant_kernel(
              mask=mask_m[:, None] & (offs_ns < F // QB)[None, :])
 
     # ---- fc2 wgrad operand: Q(H·h) along tokens (rotation as in the fused dual quantization)
+    # ROT_Q (MXFP4_ROW_CORR, part wgrad_qx): Q(H·Q(h)) from the rounded values the fc2 forward GEMM multiplies
+    # (dequantized in registers), as fused_common._quant_store
+    if ROT_Q:
+        h = _unpack_fp4(qa, sa, tl.bfloat16, BLOCK_M, BLOCK_N, QB, False, True)
     hr = tl.arange(0, QB)
     ht = tl.load(had_ptr + hr[None, :] * QB + hr[:, None])               # Hᵀ
     hg = tl.reshape(tl.trans(h), (BLOCK_N * BLOCK_M // QB, QB))          # rows (feature, token group)
@@ -545,7 +551,7 @@ def _fc1_swiglu_quant_kernel(
 
 
 def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, blockscale_selection="default",
-                     store_h=False, src_rows=None, store_y=True, pglu=None, bglu2=None, spglu=None):
+                     store_h=False, src_rows=None, store_y=True, pglu=None, bglu2=None, spglu=None, rot_q=False):
     """Fused routed fc1 + SwiGLU (or pglu: pglu = (rho, b), fp32 [E] each, see the module docstring; or bglu
     with p = 2 and slope shift c: bglu2 = (b, c), fp32 [E] each, GATE=2; or split pglu: spglu = (rho_L, rho_R, b),
     fp32 [E] each, GATE=3) + fc2 input quantization.
@@ -555,6 +561,7 @@ def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, blockscale
     expert_indices [Tp] int32, probs [Tp] (fp32 or bf16; 0 on padding rows), hadamard [32, 32]
     src_rows [Tp] int32 (optional): token of each grouped row (< 0: padding); probs are then given in the
     unpadded token order, probs [T] (no padded copy of the probs is needed)
+    rot_q (row correction): qb, sb = Q(H Q(h)) from the rounded values of qa, sa, in place of Q(H h).
     Returns y [Tp, 2F] bf16, qa [Tp, F/2], sa [Tp, F/32], qb [Tp/2, F] (view), sb [Tp/32, F] (view),
     and h [Tp, F] bf16 if store_h (tests only)."""
     Tp, KP = xq.shape
@@ -584,7 +591,7 @@ def fc1_swiglu_quant(xq, xs, wq, ws, expert_indices, probs, hadamard, blockscale
         Tp, triton.next_power_of_2(Tp),
         F=F, K=K, SCALE_SELECTION=blockscale_selection, STORE_H=store_h, ROW_MAP=src_rows is not None, STORE_Y=store_y,
         GATE=gate, PGLU_FAST=PGLU_FAST, SWIGLU_FAST=SWIGLU_FAST if gate == 0 else 0, FWD_FC1_FP32=FWD_FC1_FP32,
-        PGLU_COEF_FAST=(1 if PGLU_COEF_FAST else 0) if gate == 1 else 0,
+        PGLU_COEF_FAST=(1 if PGLU_COEF_FAST else 0) if gate == 1 else 0, ROT_Q=bool(rot_q),
     )
     out = (y, qa, sa, qb.t(), sb.t())
     return out + ((hout,) if store_h else ())
@@ -647,11 +654,11 @@ def _quant_pair_store(t, rand_a, rand_b, ht, col0, offs_m, mask_m, m0, n_cols, T
 
 @triton.autotune(configs=_bwd_configs(), key=["F", "D", "TP_BUCKET", "USE_SR", "ROW_MAP", "GATE", "PGLU_GRADS",
                                                     "PGLU_FAST", "PGLU_OPT", "PGLU_ATOMIC", "SWIGLU_FAST", "PGLU_COEF_FAST",
-                                                    "PGLU_DB_SERIES"])
+                                                    "PGLU_DB_SERIES", "CORR"])
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def _fc2_dgrad_swiglu_bwd_kernel(
     dq_ptr, ds_ptr, w_ptr, ws_ptr, idx_ptr, y_ptr, p_ptr, rows_ptr, had_ptr, rho_ptr, gb_ptr, rr_ptr,
-    gq_ptr, gs_ptr, gqt_ptr, gst_ptr, dpp_ptr, dy_ptr, cg_ptr,
+    gq_ptr, gs_ptr, gqt_ptr, gst_ptr, dpp_ptr, dy_ptr, cg_ptr, hq_ptr, hs_ptr,
     stride_we, stride_wd, stride_wse, stride_wsd, stride_wsf,
     philox_seed, philox_offset, Tp, TP_BUCKET, T_OUT, NMT,
     F: tl.constexpr, D: tl.constexpr,
@@ -660,6 +667,7 @@ def _fc2_dgrad_swiglu_bwd_kernel(
     GATE: tl.constexpr = 0, PGLU_GRADS: tl.constexpr = 3,        # bit 1: dL/dp, bit 0: dL/db; < 3 profiling only
     PGLU_FAST: tl.constexpr = 0, PGLU_OPT: tl.constexpr = 0, PGLU_ATOMIC: tl.constexpr = 0,
     SWIGLU_FAST: tl.constexpr = 0, PGLU_COEF_FAST: tl.constexpr = 0, PGLU_DB_SERIES: tl.constexpr = 0,
+    CORR: tl.constexpr = False,     # MXFP4_ROW_CORR, part fc2 (GATE=1 with PGLU_OPT >= 1, GATE=2 with BGLU_OPT=1)
 ):
     QB: tl.constexpr = 32
     DP: tl.constexpr = D // 2
@@ -874,6 +882,13 @@ def _fc2_dgrad_swiglu_bwd_kernel(
             if Tp > 0:                                      # block boundary (a store to a slot rewritten below / scratch)
                 tl.store(cg_t, 0.0)
         gate = tl.where(same, (cs * cbq) * gg, -cs * gg - cc)
+        if CORR:     # MXFP4_ROW_CORR: dh corrected for the rounding of the fc2 input, per 32 rows x 32 features
+            if Tp > 0:                                      # block boundary (cg_t is rewritten below)
+                tl.store(cg_t + NMT, 0.0)
+            dh = _patch_corr(dh, gate, v, p, hq_ptr, hs_ptr, offs_m, mask_m, n0, Tp, cg_t + NMT,
+                             F=F, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, CUT=True)
+            if Tp > 0:
+                tl.store(cg_t + NMT, 0.0)
         t = ez * ru
         gp = tl.where(same, ck * t, t)
         d_out = dh * p[:, None]
@@ -956,6 +971,11 @@ def _fc2_dgrad_swiglu_bwd_kernel(
             # eps / B^2, which only enters the per-expert sum (dL/db against fp64: 2.5e-7 relative).
             if Tp > 0:                                      # block boundary (the slot is rewritten below)
                 tl.store(cg_t, 0.0)
+            if CORR:     # MXFP4_ROW_CORR: dh corrected for the rounding of the fc2 input, per 32 rows x 32 features
+                dh = _patch_corr(dh, gate, v, p, hq_ptr, hs_ptr, offs_m, mask_m, n0, Tp, cg_t,
+                                 F=F, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, CUT=True)
+                if Tp > 0:
+                    tl.store(cg_t, 0.0)
             dpp = tl.sum((gate * v) * dh, axis=1)
             if Tp > 0:
                 tl.store(cg_t, 0.0)
@@ -1054,7 +1074,7 @@ def _fc2_dgrad_swiglu_bwd_kernel(
 
 def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, use_sr=True,
                          blockscale_selection="default", store_dy=False, src_rows=None, pglu=None,
-                         pglu_row_offsets=None, _pglu_grads=True, bglu2=None, spglu=None):
+                         pglu_row_offsets=None, _pglu_grads=True, bglu2=None, spglu=None, hq=None, hs=None):
     """Fused routed fc2 dgrad + weighted SwiGLU (or pglu: pglu = (rho, b); or bglu2 = (b, c); or split pglu:
     spglu = (rho_L, rho_R, b), as in fc1_swiglu_quant) backward + quantization of the fc1 gradient. With pglu,
     also returns dL/drho, dL/db [E] fp32 (after d(probs), before dy1); with bglu2, dL/db, dL/dc [E] fp32 in the
@@ -1067,7 +1087,10 @@ def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, u
     the fc1 output gradient dy1 quantized along 2F (fc1 dgrad) and, rotated, along tokens (fc1 wgrad);
     and d(probs) [Tp] fp32; plus dy1 [Tp, 2F] bf16 if store_dy (tests only).
     src_rows [Tp] int32 (optional): token of each grouped row (< 0: padding); probs [T] and d(probs) [T]
-    are then in the unpadded token order."""
+    are then in the unpadded token order.
+    hq [Tp, F/2], hs [Tp, F/32] (optional; qa, sa of fc1_swiglu_quant; pglu and bglu2 with their default kernel
+    settings only): with them dh is corrected for the rounding of the fc2 input, one coefficient per 32 rows x 32
+    features (fused_common._patch_corr), before the gate backward."""
     Tp, DP = dq.shape
     D = 2 * DP
     E, Dw, FP = w2q.shape
@@ -1088,6 +1111,14 @@ def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, u
     dy = torch.empty((Tp, 2 * F), dtype=torch.bfloat16, device=dev) if store_dy else y
     nmt = Tp // 32                                  # row tiles (BLOCK_M >= 32)
     gate_args, gate = _gate_args(pglu, bglu2, E, h_t, spglu)
+    corr = hq is not None
+    if corr:
+        # the correction is in the pglu branch of ALTO_PGLU_OPT >= 1 (without ALTO_PGLU_DB_SERIES) and in the bglu2
+        # branch of ALTO_BGLU_OPT=1; SwiGLU and the split pglu have their own kernels (fused_swiglu_min, fused_spglu)
+        assert (gate == 1 and PGLU_OPT >= 1 and not PGLU_DB_SERIES) or (gate == 2 and BGLU_OPT >= 1), \
+            ("row correction: pglu (ALTO_PGLU_OPT >= 1, ALTO_PGLU_DB_SERIES=0) or bglu2 (ALTO_BGLU_OPT=1) only", gate)
+        assert hq.shape == (Tp, F // 2) and hs.shape == (Tp, F // 32) and hq.is_contiguous() and hs.is_contiguous(), \
+            (hq.shape, hs.shape)
     atomic = gate == 1 and PGLU_ATOMIC and PGLU_OPT >= 1
     if atomic:
         cg = torch.zeros(2 * E + 1, dtype=torch.float64, device=dev)
@@ -1100,7 +1131,7 @@ def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, u
     _fc2_dgrad_swiglu_bwd_kernel[grid](
         dq, ds, w2q, w2s, expert_indices, y, probs.contiguous().float(),
         src_rows if src_rows is not None else expert_indices, h_t, *gate_args,
-        gq, gs, gqt, gst, dpp, dy, cg if gate else dpp,
+        gq, gs, gqt, gst, dpp, dy, cg if gate else dpp, hq if corr else dq, hs if corr else ds,
         w2q.stride(0), w2q.stride(1), w2s.stride(0), w2s.stride(1), w2s.stride(2),
         seed, offset, Tp, triton.next_power_of_2(Tp), t_out, nmt,
         F=F, D=D, USE_SR=use_sr, SCALE_SELECTION=blockscale_selection, STORE_DY=store_dy,
@@ -1109,7 +1140,7 @@ def fc2_dgrad_swiglu_bwd(dq, ds, w2q, w2s, expert_indices, y, probs, hadamard, u
         PGLU_FAST=PGLU_FAST, PGLU_OPT=PGLU_OPT if gate == 1 else (BGLU_OPT if gate == 2 else (SPGLU_OPT if gate == 3 else 0)),
         PGLU_ATOMIC=1 if atomic else 0, SWIGLU_FAST=SWIGLU_FAST if gate == 0 else 0,
         PGLU_COEF_FAST=(1 if PGLU_COEF_FAST else 0) if gate == 1 else 0,
-        PGLU_DB_SERIES=(1 if PGLU_DB_SERIES else 0) if gate in (1, 3) else 0,
+        PGLU_DB_SERIES=(1 if PGLU_DB_SERIES else 0) if gate in (1, 3) else 0, CORR=corr,
     )
     cfg = _fc2_dgrad_swiglu_bwd_kernel.best_config.kwargs
     n_tiles = triton.cdiv(F, cfg["BLOCK_N"])
